@@ -1,0 +1,9 @@
+{
+  "label": "PaymentsStripe",
+  "warnings": [
+    {
+      "severity": "info",
+      "message": "PaymentsStripe stores no standalone tables or module config secrets; Stripe API keys and webhook secrets are stored in Payments gateway entries and scrubbed by Payments."
+    }
+  ]
+}
