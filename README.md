@@ -1,5 +1,7 @@
 # PaymentsStripe
 
+> **Documentation:** [docs.totoglu.com/payments/driver-stripe/](https://docs.totoglu.com/payments/driver-stripe/)
+
 Official Stripe driver module for `Payments`, implementing one-time PaymentIntent charges, manual authorize/capture/void, full and partial refunds, vaulted SetupIntents and PaymentMethods, recurring Subscriptions (with per-seat quantity updates and metered billing via `/v1/billing/meter_events`), Stripe Connect marketplace splits/accounts/transfers, Customer Portal sessions, invoice PDF resolution, transaction status reconciliation, balance transaction fee/net extraction, dispute & external refund webhooks, `DecimalMath` minor-unit scaling, and `Stripe-Signature` HMAC-SHA256 webhook verification.
 
 ---
