@@ -1609,8 +1609,8 @@ describe('StripeGateway offline REST v1 flows and Payments integration', functio
 			['stripe-signature' => StripeSignatureVerifier::sign($refundUpdBody, $webhookSecret, $now)],
 			$config
 		);
-		expect($refundUpdEvt->newStatus)->toBeNull()
-			->and($refundUpdEvt->transactionExternalReference)->toBe('pi_parent_1')
+		expect($refundUpdEvt->newStatus)->toBe(TransactionStatus::Failed)
+			->and($refundUpdEvt->transactionExternalReference)->toBe('re_upd_1')
 			->and($refundUpdEvt->message)->toContain('expired_or_canceled_card');
 
 		$setupFailBody = (string) json_encode([
@@ -1646,5 +1646,398 @@ describe('StripeGateway offline REST v1 flows and Payments integration', functio
 			expect($e->getMessage())->not->toContain($secretKey)
 				->and($e->getMessage())->toContain('[REDACTED]');
 		}
+	});
+
+	it('executes full Payments orchestrator E2E flows: saved-source customer binding, Authorize->Capture refund webhooks, cumulative charge.refunded, invoice.voided on paused sub, and 3-decimal KWD', function (): void {
+		$boot = bootPaymentsStripeForTesting();
+		$payments = $boot['payments'];
+		$entries = \ProcessWire\Entries::requireInstance($payments);
+		$suffix = bin2hex(random_bytes(3));
+		$gwHandle = 'stripe-e2e-' . $suffix;
+		$planHandle = 'stripe-e2e-plan-' . $suffix;
+		$whSecret = 'whsec_e2e_' . $suffix;
+
+		$transport = new FakeStripeHttpTransport();
+		$prevTransport = $payments->http();
+		$payments->setHttpTransport($transport);
+
+		$gwEntry = $payments->gateways()->saveGateway([
+			'handle' => $gwHandle,
+			'title' => 'Stripe E2E',
+			'driver_key' => 'stripe',
+			'mode' => 'sandbox',
+			'is_active' => 1,
+			'credentials' => [
+				'secret_key' => 'sk_test_e2e_' . $suffix,
+				'publishable_key' => 'pk_test_e2e_' . $suffix,
+				'webhook_secret' => $whSecret,
+			],
+			'settings' => [
+				'capture_method' => 'manual',
+			],
+		]);
+		$planEntry = $entries->create(\Totoglu\Payments\Storage\PaymentsBlueprints::TYPE_PLANS, [
+			'handle' => $planHandle,
+			'title' => 'Stripe E2E Plan',
+			'amount_minor' => 2900,
+			'currency' => 'EUR',
+			'billing_interval' => 'month',
+			'interval_count' => 1,
+			'setup_fee_minor' => 500,
+			'gateway_handle' => $gwHandle,
+			'gateway_plan_refs' => [$gwHandle => 'price_e2e_' . $suffix],
+			'is_active' => 1,
+		]);
+		$planEntry->status = \Totoglu\Entries\Entity\EntryItem::STATUS_PUBLISHED;
+		$entries->save($planEntry);
+
+		try {
+			// 1. purchase() always uses capture_method=automatic even when gateway setting is manual
+			$transport->pushJson(200, [
+				'id' => 'pi_e2e_auto_' . $suffix,
+				'status' => 'succeeded',
+				'amount' => 4500,
+				'amount_received' => 4500,
+				'currency' => 'eur',
+				'latest_charge' => [
+					'id' => 'ch_e2e_auto_' . $suffix,
+					'balance_transaction' => ['fee' => 150, 'net' => 4350, 'currency' => 'eur'],
+				],
+			]);
+			$txAuto = $payments->purchase(new PaymentIntentRequest(
+				amount: Money::fromMinor(4500, 'EUR'),
+				gatewayHandle: $gwHandle,
+				payableModule: 'StripeE2E',
+				payableType: 'order',
+				payableId: 'ord-auto-' . $suffix,
+				payableReference: 'ORD-AUTO-' . $suffix,
+				cardData: ['payment_method' => 'pm_card_visa'],
+			));
+			expect($txAuto->status)->toBe(TransactionStatus::Success)
+				->and($txAuto->feeMinor)->toBe(150)
+				->and($txAuto->netMinor)->toBe(4350)
+				->and($transport->requests[0]['parsedBody']['capture_method'] ?? '')->toBe('automatic')
+				->and($transport->requests[0]['parsedBody']['metadata']['tx_hash'] ?? '')->toBe($txAuto->hash);
+
+			// 2. Cumulative charge.refunded without refunds.data never double-records an existing API refund
+			$transport->pushJson(200, [
+				'id' => 're_e2e_api_1',
+				'status' => 'succeeded',
+				'amount' => 1000,
+				'currency' => 'eur',
+			]);
+			$apiRef = $payments->refund($txAuto, Money::fromMinor(1000, 'EUR'), 'API partial refund');
+			expect($apiRef->status)->toBe(TransactionStatus::Success);
+
+			$chRefBody1 = (string) json_encode([
+				'id' => 'evt_ch_ref_1_' . $suffix,
+				'type' => 'charge.refunded',
+				'data' => [
+					'object' => [
+						'id' => 'ch_e2e_auto_' . $suffix,
+						'payment_intent' => $txAuto->externalReference,
+						'amount' => 4500,
+						'amount_refunded' => 1000,
+						'currency' => 'eur',
+					],
+				],
+			]);
+			$whRef1 = $payments->webhooks()->handleIncoming($gwHandle, $chRefBody1, [
+				'Stripe-Signature' => StripeSignatureVerifier::sign($chRefBody1, $whSecret, time()),
+			]);
+			expect($whRef1['status'])->toBe(200);
+
+			// Second partial refund from dashboard (cumulative 2500) records ONLY delta 1500
+			$chRefBody2 = (string) json_encode([
+				'id' => 'evt_ch_ref_2_' . $suffix,
+				'type' => 'charge.refunded',
+				'data' => [
+					'object' => [
+						'id' => 'ch_e2e_auto_' . $suffix,
+						'payment_intent' => $txAuto->externalReference,
+						'amount' => 4500,
+						'amount_refunded' => 2500,
+						'currency' => 'eur',
+					],
+				],
+			]);
+			$whRef2 = $payments->webhooks()->handleIncoming($gwHandle, $chRefBody2, [
+				'Stripe-Signature' => StripeSignatureVerifier::sign($chRefBody2, $whSecret, time()),
+			]);
+			expect($whRef2['status'])->toBe(200);
+			$refundChildren = array_values(array_filter(
+				$payments->tables()->findChildTransactions($txAuto->id),
+				static fn (TransactionRecord $c): bool => $c->type === TransactionType::Refund
+			));
+			expect($refundChildren)->toHaveCount(2)
+				->and($refundChildren[0]->paymentAmount->amountMinor)->toBe(1000)
+				->and($refundChildren[1]->paymentAmount->amountMinor)->toBe(1500);
+
+			// 3. Saved source passes matching customer=cus_... on purchase() and subscribe() + setup fee
+			$transport->pushJson(200, ['data' => []]);
+			$transport->pushJson(200, ['id' => 'cus_e2e_' . $suffix, 'email' => 'saved@example.test']);
+			$transport->pushJson(200, [
+				'id' => 'pm_e2e_' . $suffix,
+				'type' => 'card',
+				'customer' => null,
+				'card' => ['brand' => 'visa', 'last4' => '4242', 'exp_month' => 12, 'exp_year' => 2030],
+			]);
+			$transport->pushJson(200, [
+				'id' => 'pm_e2e_' . $suffix,
+				'type' => 'card',
+				'customer' => 'cus_e2e_' . $suffix,
+				'card' => ['brand' => 'visa', 'last4' => '4242', 'exp_month' => 12, 'exp_year' => 2030],
+			]);
+			$savedSrc = $payments->sources()->saveSource(
+				gatewayHandle: $gwHandle,
+				sourcePayload: ['payment_method' => 'pm_e2e_' . $suffix, 'email' => 'saved@example.test'],
+				contactId: null,
+				userId: 41,
+				setDefault: true,
+			);
+
+			$reqCountBeforeSaved = count($transport->requests);
+			$transport->pushJson(200, [
+				'id' => 'pi_e2e_saved_' . $suffix,
+				'status' => 'succeeded',
+				'amount' => 1200,
+				'amount_received' => 1200,
+				'currency' => 'eur',
+			]);
+			$txSaved = $payments->purchase(new PaymentIntentRequest(
+				amount: Money::fromMinor(1200, 'EUR'),
+				gatewayHandle: $gwHandle,
+				payableModule: 'StripeE2E',
+				payableType: 'order',
+				payableId: 'ord-saved-' . $suffix,
+				userId: 41,
+				paymentSourceId: $savedSrc->id,
+			));
+			expect($txSaved->status)->toBe(TransactionStatus::Success)
+				->and($transport->requests[$reqCountBeforeSaved]['parsedBody']['customer'] ?? '')->toBe('cus_e2e_' . $suffix)
+				->and($transport->requests[$reqCountBeforeSaved]['parsedBody']['payment_method'] ?? '')->toBe('pm_e2e_' . $suffix);
+
+			// 4. Subscription with setup_fee_minor (via /v1/invoiceitems) + latest_invoice + paused sub survives invoice.voided + paid invoice not downgraded by customer.subscription.updated
+			$reqCountBeforeSub = count($transport->requests);
+			$transport->pushJson(200, [
+				'id' => 'ii_e2e_setup_' . $suffix,
+				'customer' => 'cus_e2e_' . $suffix,
+				'amount' => 500,
+				'currency' => 'eur',
+			]);
+			$transport->pushJson(200, [
+				'id' => 'sub_e2e_' . $suffix,
+				'customer' => 'cus_e2e_' . $suffix,
+				'status' => 'active',
+				'current_period_start' => time(),
+				'current_period_end' => time() + 2592000,
+				'latest_invoice' => [
+					'id' => 'in_e2e_init_' . $suffix,
+					'number' => 'INV-E2E-INIT',
+					'invoice_pdf' => 'https://pay.stripe.com/in_e2e_init.pdf',
+				],
+			]);
+			$sub = $payments->subscriptions()->subscribe([
+				'plan_handle' => $planHandle,
+				'gateway_handle' => $gwHandle,
+				'user_id' => 41,
+				'payment_source_id' => $savedSrc->id,
+				'customer_email' => 'saved@example.test',
+			]);
+			expect($sub->externalSubscriptionId)->toBe('sub_e2e_' . $suffix)
+				->and($transport->requests[$reqCountBeforeSub]['url'])->toBe('https://api.stripe.com/v1/invoiceitems')
+				->and($transport->requests[$reqCountBeforeSub]['parsedBody']['amount'] ?? '')->toBe('500')
+				->and($transport->requests[$reqCountBeforeSub + 1]['parsedBody']['customer'] ?? '')->toBe('cus_e2e_' . $suffix)
+				->and($transport->requests[$reqCountBeforeSub + 1]['parsedBody']['default_payment_method'] ?? '')->toBe('pm_e2e_' . $suffix)
+				->and(isset($transport->requests[$reqCountBeforeSub + 1]['parsedBody']['add_invoice_items']))->toBeFalse();
+
+			// Pause subscription, then receive invoice.voided -> must stay paused (NOT canceled!)
+			$transport->pushJson(200, [
+				'id' => 'sub_e2e_' . $suffix,
+				'customer' => 'cus_e2e_' . $suffix,
+				'status' => 'active',
+				'pause_collection' => ['behavior' => 'void'],
+			]);
+			$pausedSub = $payments->subscriptions()->pause($sub->id, 'Seasonal pause');
+			expect($pausedSub->status->value)->toBe('paused');
+
+			$voidInvBody = (string) json_encode([
+				'id' => 'evt_inv_void_' . $suffix,
+				'type' => 'invoice.voided',
+				'data' => [
+					'object' => [
+						'id' => 'in_e2e_void_' . $suffix,
+						'subscription' => 'sub_e2e_' . $suffix,
+						'customer' => 'cus_e2e_' . $suffix,
+						'currency' => 'eur',
+						'amount_due' => 2900,
+						'status' => 'void',
+					],
+				],
+			]);
+			$payments->webhooks()->handleIncoming($gwHandle, $voidInvBody, [
+				'Stripe-Signature' => StripeSignatureVerifier::sign($voidInvBody, $whSecret, time()),
+			]);
+			expect($payments->subscriptions()->getSubscription($sub->id)?->status->value)->toBe('paused');
+
+			// customer.subscription.updated echoing latest_invoice must NOT downgrade paid initial invoice to open
+			$subUpdBody = (string) json_encode([
+				'id' => 'evt_sub_upd_' . $suffix,
+				'type' => 'customer.subscription.updated',
+				'data' => [
+					'object' => [
+						'id' => 'sub_e2e_' . $suffix,
+						'customer' => 'cus_e2e_' . $suffix,
+						'status' => 'active',
+						'pause_collection' => ['behavior' => 'void'],
+						'latest_invoice' => 'in_e2e_init_' . $suffix,
+					],
+				],
+			]);
+			$payments->webhooks()->handleIncoming($gwHandle, $subUpdBody, [
+				'Stripe-Signature' => StripeSignatureVerifier::sign($subUpdBody, $whSecret, time()),
+			]);
+			$initInv = $payments->tables()->findInvoiceByExternalId($gwHandle, 'in_e2e_init_' . $suffix);
+			expect($initInv?->status)->toBe('paid');
+
+			// 5. 3-decimal KWD rounding (divisible by 10 for Stripe)
+			$stripeDriver = $payments->drivers()->getDriver('stripe');
+			expect($stripeDriver)->toBeInstanceOf(StripeGateway::class);
+			if ($stripeDriver instanceof StripeGateway) {
+				expect($stripeDriver->toStripeMinorAmount(Money::fromMinor(12345, 'KWD', 3)))->toBe(12350)
+					->and($stripeDriver->toStripeMinorAmount(Money::fromMinor(5000, 'IQD', 3)))->toBe(5000);
+			}
+		} finally {
+			$payments->setHttpTransport($prevTransport);
+			$db = $payments->wire()->database;
+			$tables = $payments->tables();
+			foreach ([
+				\Totoglu\Payments\Storage\PaymentsTableManager::TABLE_SUBSCRIPTION_EVENTS,
+				\Totoglu\Payments\Storage\PaymentsTableManager::TABLE_SUBSCRIPTION_INVOICES,
+			] as $tblKey) {
+				try {
+					$t = $db->escapeTable($tables->tableName($tblKey));
+					$subTbl = $db->escapeTable($tables->tableName(\Totoglu\Payments\Storage\PaymentsTableManager::TABLE_SUBSCRIPTIONS));
+					$st = $db->prepare("DELETE FROM `{$t}` WHERE `subscription_id` IN (SELECT `id` FROM `{$subTbl}` WHERE `gateway_handle` = :gw)");
+					$st->bindValue(':gw', $gwHandle, \PDO::PARAM_STR);
+					$db->execute($st);
+				} catch (\Throwable) {
+				}
+			}
+			foreach ([
+				\Totoglu\Payments\Storage\PaymentsTableManager::TABLE_SUBSCRIPTIONS,
+				\Totoglu\Payments\Storage\PaymentsTableManager::TABLE_TRANSACTIONS,
+				\Totoglu\Payments\Storage\PaymentsTableManager::TABLE_SOURCES,
+				\Totoglu\Payments\Storage\PaymentsTableManager::TABLE_WEBHOOK_EVENTS,
+			] as $tblKey) {
+				try {
+					$t = $db->escapeTable($tables->tableName($tblKey));
+					$st = $db->prepare("DELETE FROM `{$t}` WHERE `gateway_handle` = :gw");
+					$st->bindValue(':gw', $gwHandle, \PDO::PARAM_STR);
+					$db->execute($st);
+				} catch (\Throwable) {
+				}
+			}
+			$entries->delete($planEntry->id, true);
+			$entries->delete($gwEntry->id, true);
+		}
+	});
+
+	it('prevents Void/Capture false settlement on requires_capture, handles failed/canceled refund updates, and supports setup_fee_product_id', function (): void {
+		$transport = new FakeStripeHttpTransport();
+		$gateway = new StripeGateway($transport);
+		$whSecret = 'whsec_s1_s3_test';
+		$cfg = [
+			'secret_key' => 'sk_test_s1_s3_123456',
+			'webhook_secret' => $whSecret,
+			'_reconcile' => true,
+		];
+
+		// 1. Void tx reconciled while PI is still requires_capture -> Pending (NOT Success!)
+		$voidTx = TransactionRecord::fromRow([
+			'id' => 'tx-void-1',
+			'hash' => str_repeat('a', 64),
+			'type' => TransactionType::Void->value,
+			'status' => TransactionStatus::Pending->value,
+			'amount_minor' => 5000,
+			'currency' => 'USD',
+			'payment_amount_minor' => 5000,
+			'payment_currency' => 'USD',
+			'external_reference' => 'pi_void_hold',
+		]);
+		$transport->pushJson(200, ['id' => 'pi_void_hold', 'status' => 'requires_capture', 'amount' => 5000, 'currency' => 'usd', 'metadata' => ['tx_hash' => str_repeat('f', 64)]]);
+		expect($gateway->fetchTransactionStatus($voidTx, $cfg)->status)->toBe(TransactionStatus::Pending);
+
+		// Void tx reconciled when PI is already succeeded -> Failed (NOT Success!)
+		$transport->pushJson(200, ['id' => 'pi_void_hold', 'status' => 'succeeded', 'amount' => 5000, 'amount_received' => 5000, 'currency' => 'usd', 'metadata' => ['tx_hash' => str_repeat('f', 64)]]);
+		expect($gateway->fetchTransactionStatus($voidTx, $cfg)->status)->toBe(TransactionStatus::Failed);
+
+		// 2. Capture tx reconciled while PI is still requires_capture (with parent tx_hash) -> Pending (NOT Success!)
+		$captureTx = TransactionRecord::fromRow([
+			'id' => 'tx-cap-1',
+			'hash' => str_repeat('b', 64),
+			'type' => TransactionType::Capture->value,
+			'status' => TransactionStatus::Processing->value,
+			'amount_minor' => 5000,
+			'currency' => 'USD',
+			'payment_amount_minor' => 5000,
+			'payment_currency' => 'USD',
+			'external_reference' => 'pi_cap_uncap',
+		]);
+		$transport->pushJson(200, ['id' => 'pi_cap_uncap', 'status' => 'requires_capture', 'amount' => 5000, 'currency' => 'usd', 'metadata' => ['tx_hash' => str_repeat('e', 64)]]);
+		expect($gateway->fetchTransactionStatus($captureTx, $cfg)->status)->toBe(TransactionStatus::Pending);
+
+		// 2b. completeReturn() on Capture with empty externalReference still enforces requireTxHashMatch=true
+		$emptyCapTx = TransactionRecord::fromRow([
+			'id' => 'tx-cap-empty-ext',
+			'hash' => str_repeat('b', 64),
+			'type' => TransactionType::Capture->value,
+			'status' => TransactionStatus::Pending->value,
+			'amount_minor' => 5000,
+			'currency' => 'USD',
+			'payment_amount_minor' => 5000,
+			'payment_currency' => 'USD',
+			'external_reference' => '',
+		]);
+		$transport->pushJson(200, ['id' => 'pi_attacker_1', 'status' => 'succeeded', 'amount' => 5000, 'amount_received' => 5000, 'currency' => 'usd', 'metadata' => ['tx_hash' => str_repeat('9', 64)]]);
+		expect(static fn() => $gateway->completeReturn($emptyCapTx, ['payment_intent' => 'pi_attacker_1'], $cfg))
+			->toThrow(\ProcessWire\WireException::class);
+
+		// 3. charge.refund.updated with status=failed transitions refund ref to Failed with transactionHash=null (never hijacks parent)
+		$failRefBody = (string) json_encode([
+			'id' => 'evt_ref_fail_1',
+			'type' => 'charge.refund.updated',
+			'data' => [
+				'object' => [
+					'id' => 're_async_fail_1',
+					'payment_intent' => 'pi_async_1',
+					'status' => 'failed',
+					'failure_reason' => 'expired_or_canceled_card',
+					'amount' => 2000,
+					'currency' => 'usd',
+					'metadata' => ['tx_hash' => str_repeat('a', 64)],
+				],
+			],
+		]);
+		$failEvt = $gateway->verifyAndParseWebhook($failRefBody, [
+			'Stripe-Signature' => StripeSignatureVerifier::sign($failRefBody, $whSecret, time()),
+		], $cfg);
+		expect($failEvt->transactionExternalReference)->toBe('re_async_fail_1')
+			->and($failEvt->transactionHash)->toBeNull()
+			->and($failEvt->newStatus)->toBe(TransactionStatus::Failed)
+			->and($failEvt->refund)->toBeNull();
+
+		// 4. createSubscription with setup_fee_product_id uses add_invoice_items[].price_data.product (never product_data)
+		$transport->pushJson(200, ['id' => 'sub_prod_setup', 'customer' => 'cus_1', 'status' => 'active']);
+		$gateway->createSubscription([
+			'customer_id' => 'cus_1',
+			'plan_ref' => 'price_monthly_1',
+			'currency' => 'USD',
+			'setup_fee_minor' => 1500,
+			'setup_fee_product_id' => 'prod_setup_1',
+		], $cfg);
+		$lastReq = $transport->requests[count($transport->requests) - 1]['parsedBody'];
+		expect($lastReq['add_invoice_items'][0]['price_data']['product'] ?? '')->toBe('prod_setup_1')
+			->and(isset($lastReq['add_invoice_items'][0]['price_data']['product_data']))->toBeFalse();
 	});
 });
