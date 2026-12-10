@@ -6,7 +6,7 @@ namespace ProcessWire;
 
 return [
 	'title' => 'Payments — Stripe Driver',
-	'version' => 11,
+	'version' => 12,
 	'summary' => 'Stripe REST v1 payment gateway driver for Payments supporting PaymentIntents, Checkout Sessions, saved PaymentMethods, Subscriptions, Customer Portal, and HMAC-SHA256 webhooks.',
 	'author' => 'İskender Totoğlu',
 	'href' => 'https://github.com/trk/PaymentsStripe',
