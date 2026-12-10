@@ -93,6 +93,8 @@ final class StripeGateway extends Wire implements
 		'requested_by_customer' => true,
 	];
 
+	private const int MAX_WEBHOOK_BODY_BYTES = 2_097_152;
+
 	public function __construct(
 		private readonly ?HttpTransportInterface $httpTransport = null,
 		private readonly ?StripeSignatureVerifier $signatureVerifier = null,
@@ -161,7 +163,7 @@ final class StripeGateway extends Wire implements
 		return [
 			[
 				'name' => 'secret_key',
-				'type' => 'password',
+				'type' => 'secret',
 				'secret' => true,
 				'isSecret' => true,
 				'secretMasked' => true,
@@ -179,7 +181,7 @@ final class StripeGateway extends Wire implements
 			],
 			[
 				'name' => 'webhook_secret',
-				'type' => 'password',
+				'type' => 'secret',
 				'secret' => true,
 				'isSecret' => true,
 				'secretMasked' => true,
@@ -189,7 +191,7 @@ final class StripeGateway extends Wire implements
 			],
 			[
 				'name' => 'capture_method',
-				'type' => 'select',
+				'type' => 'segmented',
 				'label' => 'Default Capture Method',
 				'default' => 'automatic',
 				'options' => [
@@ -438,9 +440,9 @@ final class StripeGateway extends Wire implements
 			? trim($tx->responseData['payment_intent'])
 			: '';
 
-		$reqSessionId = trim((string) ($requestData['session_id'] ?? ''));
-		$reqSetupIntentId = trim((string) ($requestData['setup_intent'] ?? ''));
-		$reqPaymentIntentId = trim((string) ($requestData['payment_intent'] ?? ''));
+		$reqSessionId = $this->scalarString($requestData['session_id'] ?? null);
+		$reqSetupIntentId = $this->scalarString($requestData['setup_intent'] ?? null);
+		$reqPaymentIntentId = $this->scalarString($requestData['payment_intent'] ?? null);
 
 		if ($extRef !== '') {
 			$authoritativeId = $this->assertValidStripeId($extRef, 'transaction reference');
@@ -903,7 +905,7 @@ final class StripeGateway extends Wire implements
 			'setupIntentId' => (string) ($setupIntent['id'] ?? ''),
 			'clientSecret' => (string) ($setupIntent['client_secret'] ?? ''),
 			'status' => (string) ($setupIntent['status'] ?? ''),
-			'customerId' => (string) ($setupIntent['customer'] ?? $customerId),
+			'customerId' => $this->extractStripeObjectId($setupIntent['customer'] ?? null) ?: $customerId,
 			'publishableKey' => trim((string) ($gatewayConfig['publishable_key'] ?? '')),
 		];
 	}
@@ -937,9 +939,9 @@ final class StripeGateway extends Wire implements
 		if ($pmId === '' && $setupIntentId !== '') {
 			$cleanSeti = $this->assertValidStripeId($setupIntentId, 'SetupIntent');
 			$seti = $this->client()->get('/setup_intents/' . rawurlencode($cleanSeti), $gatewayConfig);
-			$pmId = trim((string) ($seti['payment_method'] ?? ''));
-			if ($resolvedCustomer === '' && is_string($seti['customer'] ?? null)) {
-				$resolvedCustomer = trim($seti['customer']);
+			$pmId = $this->extractStripeObjectId($seti['payment_method'] ?? null);
+			if ($resolvedCustomer === '') {
+				$resolvedCustomer = $this->extractStripeObjectId($seti['customer'] ?? null);
 			}
 		}
 
@@ -1125,8 +1127,9 @@ final class StripeGateway extends Wire implements
 		} catch (\Throwable $e) {
 			if ($createdInvoiceItemId !== '') {
 				try {
-					$this->client()->request('DELETE', '/invoiceitems/' . rawurlencode($createdInvoiceItemId), $gatewayConfig);
+					$this->client()->delete('/invoiceitems/' . rawurlencode($createdInvoiceItemId), $gatewayConfig);
 				} catch (\Throwable) {
+					// Best-effort cleanup; preserve the primary subscription creation failure.
 				}
 			}
 			throw $e;
@@ -1243,13 +1246,10 @@ final class StripeGateway extends Wire implements
 			throw new WireException('Stripe reportUsage requires a positive usage quantity.');
 		}
 
-		$customerId = trim((string) ($context['external_customer_id'] ?? ''));
+		$customerId = $this->scalarString($context['external_customer_id'] ?? null);
 		if ($customerId === '') {
 			$sub = $this->client()->get('/subscriptions/' . rawurlencode($subId), $gatewayConfig);
-			$rawCustomer = $sub['customer'] ?? '';
-			$customerId = is_string($rawCustomer)
-				? trim($rawCustomer)
-				: (is_array($rawCustomer) ? trim((string) ($rawCustomer['id'] ?? '')) : '');
+			$customerId = $this->extractStripeObjectId($sub['customer'] ?? null);
 		}
 		if ($customerId === '') {
 			throw new WireException("Unable to resolve Stripe customer ID for subscription '{$subId}'.");
@@ -1326,12 +1326,7 @@ final class StripeGateway extends Wire implements
 		}
 
 		if (isset($payload['metadata']) && is_array($payload['metadata']) && $payload['metadata'] !== []) {
-			$cleanMeta = [];
-			foreach ($payload['metadata'] as $k => $v) {
-				if (is_scalar($v)) {
-					$cleanMeta[substr((string) $k, 0, 40)] = substr((string) $v, 0, 500);
-				}
-			}
+			$cleanMeta = $this->normalizeMetadata($payload['metadata']);
 			if ($cleanMeta !== []) {
 				$params['metadata'] = $cleanMeta;
 			}
@@ -1389,16 +1384,17 @@ final class StripeGateway extends Wire implements
 			if (str_starts_with($cleanSource, 'ch_') || str_starts_with($cleanSource, 'py_')) {
 				$params['source_transaction'] = $this->assertValidStripeId($cleanSource, 'Source Transaction');
 			} elseif (str_starts_with($cleanSource, 'pi_')) {
+				$cleanPi = $this->assertValidStripeId($cleanSource, 'PaymentIntent');
 				try {
-					$piObj = $this->client()->get('/payment_intents/' . rawurlencode($cleanSource), $gatewayConfig);
-					$latestCh = is_string($piObj['latest_charge'] ?? null) ? trim($piObj['latest_charge']) : '';
+					$piObj = $this->client()->get('/payment_intents/' . rawurlencode($cleanPi), $gatewayConfig);
+					$latestCh = $this->extractStripeObjectId($piObj['latest_charge'] ?? null);
 					if ($latestCh !== '' && (str_starts_with($latestCh, 'ch_') || str_starts_with($latestCh, 'py_'))) {
 						$params['source_transaction'] = $latestCh;
 					} else {
-						$params['transfer_group'] = substr($cleanSource, 0, 100);
+						$params['transfer_group'] = substr($cleanPi, 0, 100);
 					}
 				} catch (\Throwable) {
-					$params['transfer_group'] = substr($cleanSource, 0, 100);
+					$params['transfer_group'] = substr($cleanPi, 0, 100);
 				}
 			} else {
 				$params['transfer_group'] = substr($cleanSource, 0, 100);
@@ -1576,6 +1572,10 @@ final class StripeGateway extends Wire implements
 	 */
 	public function verifyAndParseWebhook(string $rawBody, array $headers, array $gatewayConfig): WebhookEvent
 	{
+		if (strlen($rawBody) > self::MAX_WEBHOOK_BODY_BYTES) {
+			throw new WireException('Stripe webhook payload exceeds maximum allowed byte size.');
+		}
+
 		$rawSecret = $gatewayConfig['webhook_secret'] ?? '';
 		/** @var string|list<string> $secret */
 		$secret = is_array($rawSecret)
@@ -1650,8 +1650,13 @@ final class StripeGateway extends Wire implements
 	{
 		$stripeScale = $this->stripeMinorUnits($money->currency);
 		$scaled = $this->scaleMinorUnits($money->amountMinor, $money->minorUnits, $stripeScale);
-		if ($stripeScale === 3 && $scaled % 10 !== 0) {
-			$scaled = (int) (round($scaled / 10) * 10);
+		if ($stripeScale === 3) {
+			$remainder = $scaled % 10;
+			if ($remainder !== 0) {
+				$scaled += $remainder >= 5
+					? (10 - $remainder)
+					: ($remainder <= -5 ? (-10 - $remainder) : -$remainder);
+			}
 		}
 
 		return $scaled;
@@ -1787,10 +1792,11 @@ final class StripeGateway extends Wire implements
 		string $customerId,
 		bool $confirmRequested,
 	): void {
+		$cleanReturnUrl = $this->normalizeAbsoluteStripeUrl($request->returnUrl);
 		$pmTypes = $request->metadata['payment_method_types'] ?? null;
 		if (is_array($pmTypes) && $pmTypes !== []) {
 			$params['payment_method_types'] = array_values(array_map('strval', $pmTypes));
-		} elseif ($confirmRequested && trim($request->returnUrl) === '') {
+		} elseif ($confirmRequested && $cleanReturnUrl === '') {
 			$params['automatic_payment_methods'] = [
 				'enabled' => true,
 				'allow_redirects' => 'never',
@@ -1807,8 +1813,8 @@ final class StripeGateway extends Wire implements
 		}
 		if ($confirmRequested) {
 			$params['confirm'] = true;
-			if (trim($request->returnUrl) !== '') {
-				$params['return_url'] = trim($request->returnUrl);
+			if ($cleanReturnUrl !== '') {
+				$params['return_url'] = $cleanReturnUrl;
 			}
 		}
 
@@ -1907,6 +1913,9 @@ final class StripeGateway extends Wire implements
 		));
 		if ($rawCancel !== '') {
 			$cancelUrl = $this->normalizeAbsoluteStripeUrl($rawCancel);
+			if ($cancelUrl === '') {
+				throw new WireException('Stripe Hosted Checkout cancelUrl must be a valid http(s) URL or root-relative path.');
+			}
 		} else {
 			$sep = str_contains($successUrl, '?') ? '&' : '?';
 			$cancelUrl = $successUrl . $sep . 'canceled=1';
@@ -2345,7 +2354,7 @@ final class StripeGateway extends Wire implements
 			? trim((string) ($expandedPi['id'] ?? ''))
 			: (is_string($session['payment_intent'] ?? null) ? trim($session['payment_intent']) : '');
 
-		$reqPiId = trim((string) ($requestData['payment_intent'] ?? ''));
+		$reqPiId = $this->scalarString($requestData['payment_intent'] ?? null);
 		if ($reqPiId !== '' && $piId !== '' && $reqPiId !== $piId) {
 			throw new WireException('Return payment_intent does not match retrieved checkout session.');
 		}
@@ -2557,7 +2566,7 @@ final class StripeGateway extends Wire implements
 
 		$result = [
 			'subscriptionId' => (string) ($sub['id'] ?? ''),
-			'customerId' => (string) ($sub['customer'] ?? ''),
+			'customerId' => $this->extractStripeObjectId($sub['customer'] ?? null),
 			'status' => $status,
 			'planRef' => $planRef,
 			'currentPeriodStart' => $this->formatTimestamp($periodStart),
@@ -3001,11 +3010,14 @@ final class StripeGateway extends Wire implements
 			? $this->fromStripeMinorToWireMinor($rawTax, $currency)
 			: 0;
 
-		$subId = trim((string) (
-			$obj['subscription']
-			?? ($obj['parent']['subscription_details']['subscription'] ?? ($obj['lines']['data'][0]['subscription'] ?? ''))
-		));
-		$customerId = is_string($obj['customer'] ?? null) ? trim($obj['customer']) : '';
+		$subId = $this->extractStripeObjectId($obj['subscription'] ?? null);
+		if ($subId === '') {
+			$subId = $this->extractStripeObjectId($obj['parent']['subscription_details']['subscription'] ?? null);
+		}
+		if ($subId === '') {
+			$subId = $this->extractStripeObjectId($obj['lines']['data'][0]['subscription'] ?? null);
+		}
+		$customerId = $this->extractStripeObjectId($obj['customer'] ?? null);
 		$firstLine = is_array($obj['lines']['data'][0] ?? null) ? $obj['lines']['data'][0] : [];
 		$planRef = trim((string) (
 			$firstLine['price']['id']
@@ -3153,13 +3165,13 @@ final class StripeGateway extends Wire implements
 	private function normalizeAbsoluteStripeUrl(string $rawUrl): string
 	{
 		$clean = trim($rawUrl);
-		if ($clean === '') {
+		if ($clean === '' || preg_match('/[\x00-\x1F\x7F]/', $clean) === 1) {
 			return '';
 		}
-		if (preg_match('/^https?:\/\//i', $clean) === 1) {
+		if (preg_match('/^https?:\/\/[^\/\s]/i', $clean) === 1) {
 			return $clean;
 		}
-		if (str_starts_with($clean, '/')) {
+		if (str_starts_with($clean, '/') && !str_starts_with($clean, '//')) {
 			$httpRoot = '';
 			try {
 				$pw = $this->wire();
@@ -3174,7 +3186,24 @@ final class StripeGateway extends Wire implements
 			}
 		}
 
-		return $clean;
+		return '';
+	}
+
+	private function scalarString(mixed $value): string
+	{
+		return is_scalar($value) ? trim((string) $value) : '';
+	}
+
+	private function extractStripeObjectId(mixed $value): string
+	{
+		if (is_string($value)) {
+			return trim($value);
+		}
+		if (is_array($value) && is_string($value['id'] ?? null)) {
+			return trim($value['id']);
+		}
+
+		return '';
 	}
 
 	private function resolvePaymentIntentId(TransactionRecord $tx): string

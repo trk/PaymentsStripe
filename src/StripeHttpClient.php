@@ -176,9 +176,9 @@ final class StripeHttpClient
 	 */
 	private function resolveSecretKey(array $gatewayConfig): string
 	{
-		$secretKey = trim((string) ($gatewayConfig['secret_key'] ?? ''));
-		if ($secretKey === '') {
-			throw new WireException('Stripe gateway secret_key is not configured.');
+		$secretKey = is_scalar($gatewayConfig['secret_key'] ?? null) ? trim((string) $gatewayConfig['secret_key']) : '';
+		if ($secretKey === '' || preg_match('/[\x00-\x1F\x7F]/', $secretKey) === 1) {
+			throw new WireException('Stripe gateway secret_key is not configured or contains invalid characters.');
 		}
 
 		return $secretKey;
