@@ -122,10 +122,10 @@ describe('StripeGateway offline REST v1 flows and Payments integration', functio
 		foreach ($schema as $field) {
 			$byName[(string) $field['name']] = $field;
 		}
-		expect($byName['secret_key']['type'])->toBe('password');
+		expect($byName['secret_key']['type'])->toBe('secret');
 		expect($byName['secret_key']['isSecret'])->toBeTrue();
 		expect($byName['secret_key']['secretMasked'])->toBeTrue();
-		expect($byName['webhook_secret']['type'])->toBe('password');
+		expect($byName['webhook_secret']['type'])->toBe('secret');
 		expect($byName['webhook_secret']['isSecret'])->toBeTrue();
 		expect($byName['webhook_secret']['secretMasked'])->toBeTrue();
 		expect($byName['webhook_tolerance_seconds']['default'])->toBe(300);
@@ -2039,5 +2039,77 @@ describe('StripeGateway offline REST v1 flows and Payments integration', functio
 		$lastReq = $transport->requests[count($transport->requests) - 1]['parsedBody'];
 		expect($lastReq['add_invoice_items'][0]['price_data']['product'] ?? '')->toBe('prod_setup_1')
 			->and(isset($lastReq['add_invoice_items'][0]['price_data']['product_data']))->toBeFalse();
+	});
+
+	it('enforces integer 3-decimal rounding, webhook byte limits, URL scheme guards, and Stripe ID validation', function (): void {
+		$transport = new FakeStripeHttpTransport();
+		$gateway = new StripeGateway($transport);
+		$config = [
+			'secret_key' => 'sk_test_hardening_1',
+			'webhook_secret' => 'whsec_hardening_1',
+		];
+
+		// 1. Exact integer rounding for 3-decimal currencies (KWD must end in 0 for Stripe)
+		expect($gateway->toStripeMinorAmount(Money::fromMinor(1234, 'KWD', 3)))->toBe(1230)
+			->and($gateway->toStripeMinorAmount(Money::fromMinor(1235, 'KWD', 3)))->toBe(1240)
+			->and($gateway->toStripeMinorAmount(Money::fromMinor(-1234, 'KWD', 3)))->toBe(-1230)
+			->and($gateway->toStripeMinorAmount(Money::fromMinor(-1235, 'KWD', 3)))->toBe(-1240)
+			->and($gateway->toStripeMinorAmount(Money::fromMinor(1250, 'KWD', 3)))->toBe(1250);
+
+		// 2. Reject oversized webhook raw bodies (> 2 MiB) before HMAC/JSON decode
+		$oversizedBody = str_repeat('a', 2_097_153);
+		expect(fn () => $gateway->verifyAndParseWebhook(
+			$oversizedBody,
+			['Stripe-Signature' => 't=' . time() . ',v1=' . str_repeat('0', 64)],
+			$config
+		))->toThrow(WireException::class);
+
+		// 3. Reject protocol-relative and non-http(s) URLs in Hosted Checkout
+		expect(fn () => $gateway->purchase(new PaymentIntentRequest(
+			amount: Money::fromMinor(1000, 'USD'),
+			returnUrl: '//evil.example/return',
+			metadata: ['checkout_mode' => 'hosted'],
+		), $config))->toThrow(WireException::class);
+
+		expect(fn () => $gateway->purchase(new PaymentIntentRequest(
+			amount: Money::fromMinor(1000, 'USD'),
+			returnUrl: 'https://shop.example.com/return',
+			cancelUrl: 'javascript:alert(1)',
+			metadata: ['checkout_mode' => 'hosted'],
+		), $config))->toThrow(WireException::class);
+
+		// 4. Reject invalid pi_ sourceTransactionRef in createTransfer()
+		expect(fn () => $gateway->createTransfer(
+			'acct_valid_1',
+			Money::fromMinor(1000, 'USD'),
+			'pi_bad/../customers',
+			$config
+		))->toThrow(WireException::class);
+
+		// 5. Reject control characters in secret_key
+		expect(fn () => $gateway->purchase(
+			new PaymentIntentRequest(Money::fromMinor(1000, 'USD')),
+			['secret_key' => "sk_test_bad\r\nX-Injected: 1"]
+		))->toThrow(WireException::class);
+
+		// 6. Safely handle array-shaped query params in completeReturn() without PHP warnings
+		$transport->pushJson(200, [
+			'id' => 'pi_arr_1',
+			'status' => 'succeeded',
+			'amount' => 1000,
+			'amount_received' => 1000,
+			'currency' => 'usd',
+		]);
+		$tx = TransactionRecord::fromRow([
+			'id' => 'tx-arr-1',
+			'hash' => str_repeat('a', 64),
+			'type' => 'purchase',
+			'status' => 'redirect',
+			'amount_minor' => 1000,
+			'currency' => 'USD',
+			'external_reference' => 'pi_arr_1',
+		]);
+		$outcome = $gateway->completeReturn($tx, ['session_id' => ['nested'], 'payment_intent' => ['nested']], $config);
+		expect($outcome->status)->toBe(TransactionStatus::Success);
 	});
 });
