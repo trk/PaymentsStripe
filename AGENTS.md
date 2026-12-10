@@ -19,7 +19,7 @@ Authoritative development rules for `site/modules/PaymentsStripe` (`ProcessWire\
 
 ## 2. Boot, Transport & Verification Rules
 
-- **Pure Static `getModuleInfo()` & Pull-Discovery Boot:** Keep `getModuleInfo()` strictly static (`'autoload' => false, 'singular' => true, 'paymentsDriver' => true`), register `Totoglu\PaymentsStripe` -> `src/` in `__construct()`/`wired()`/`init()`/`gateway()`, and register `StripeGateway` lazily via `Payments::registerDrivers` inside `init()`.
+- **Pure Static `PaymentsStripe.info.php` & Pull-Discovery Boot:** Keep `PaymentsStripe.info.php` strictly static (`'autoload' => false, 'singular' => true, 'paymentsDriver' => true`), register `Totoglu\PaymentsStripe` -> `src/` in `__construct()`/`wired()`/`init()`/`gateway()`, and register `StripeGateway` lazily via `Payments::registerDrivers` inside `init()`.
 - **Injected SSRF-Safe HTTP Transport:** Route all outbound requests through `StripeHttpClient` over `HttpTransportInterface` (`Payments::http()`); never call raw `curl_*`, `file_get_contents`, or third-party HTTP clients directly.
 - **Stripe Minor Units:** Perform every monetary scaling conversion through `StripeGateway::toStripeMinorAmount()` and `fromStripeMinorAmount()` backed by `Currency` `Money`.
 - **Constant-Time Webhook Security:** Validate `Stripe-Signature` timestamps and multi-`v1` HMAC-SHA256 signatures via `StripeSignatureVerifier` (injectable clock for deterministic tests) before returning `WebhookEvent`.

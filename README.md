@@ -96,10 +96,10 @@ Configure credentials in `Setup > Payments > Gateways` (or inject via `$env:VAR`
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `secret_key` | `password` (secret) | `''` | Stripe API secret key (`sk_test_...` / `sk_live_...`). Supports `$env:` / `$config:` references and `'enc:v1:'` encryption. |
-| `publishable_key` | `string` | `''` | Client publishable key (`pk_test_...` / `pk_live_...`) for onsite confirmation flows. |
+| `secret_key` | `password` (secret) | `''` | Stripe API secret or restricted key (`rk_...` recommended, or `sk_test_...` / `sk_live_...`). Supports `$env:` / `$config:` references and `'enc:v1:'` encryption. |
+| `publishable_key` | `text` | `''` | Client publishable key (`pk_test_...` / `pk_live_...`) for onsite confirmation flows. |
 | `webhook_secret` | `password` (secret) | `''` | Endpoint signing secret (`whsec_...`; supports rotated comma-separated or list values) used by `StripeSignatureVerifier`. |
-| `capture_method` | `select` | `'automatic'` | PaymentIntent capture strategy (`'automatic'` or `'manual'`). |
+| `capture_method` | `select` | `'automatic'` | Default capture preference (`'automatic'` or `'manual'`; `purchase()` always captures automatically and `authorize()` holds for manual capture). |
 | `webhook_tolerance_seconds` | `integer` | `300` | Maximum allowed timestamp drift (seconds, minimum `1`) when verifying `Stripe-Signature`. |
 | `api_base_url` | `url` | `'https://api.stripe.com/v1'` | HTTPS `*.stripe.com` REST base URL (validated without embedded credentials). |
 

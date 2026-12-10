@@ -24,7 +24,7 @@ flowchart LR
 
 ## Boot & Lazy Registration Lifecycle
 
-1. **Autoloading & Metadata (`getModuleInfo()` / `__construct()`):** Declares `'autoload' => false, 'singular' => true, 'paymentsDriver' => true` so `Payments` loads it on demand when drivers boot. Registers `Totoglu\PaymentsStripe` -> `src/` via `WireClassLoader`, keeping `static getModuleInfo()` literal and free of `src/` class loading.
+1. **Autoloading & Metadata (`PaymentsStripe.info.php` / `__construct()`):** Declares `'autoload' => false, 'singular' => true, 'paymentsDriver' => true` so `Payments` loads it on demand when drivers boot. Registers `Totoglu\PaymentsStripe` -> `src/` via `WireClassLoader`, keeping `PaymentsStripe.info.php` literal and free of `src/` class loading.
 2. **Driver Hook (`init()`):** Attaches `addHookAfter('Payments::registerDrivers', ...)` so `StripeGateway` is instantiated only when `Payments\Service\DriverRegistry` initializes on demand.
 3. **Runtime Transport Binding:** Resolves `Payments::http()` when `StripeGateway` is constructed, enabling test suites to substitute deterministic HTTP stubs via `Payments::setHttpTransport()`.
 

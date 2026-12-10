@@ -6,11 +6,11 @@ Public PHP API for `ProcessWire\PaymentsStripe`, `Totoglu\PaymentsStripe\StripeG
 
 ## Module Facade: `ProcessWire\PaymentsStripe`
 
-Implements `Module`. Module descriptor: `autoload => false`, `singular => true`, `permanent => false`, `paymentsDriver => true`, `requires => ['PHP>=8.4', 'ProcessWire>=3.0.271', 'Payments']`.
+Implements `Module`. Module descriptor is declared in `PaymentsStripe.info.php` (`autoload => false`, `singular => true`, `permanent => false`, `paymentsDriver => true`, `requires => ['PHP>=8.4', 'ProcessWire>=3.0.271', 'Payments']`).
 
 | Method | Signature | Description |
 |---|---|---|
-| `getModuleInfo` | `public static function getModuleInfo(): array` | Pure static ProcessWire module descriptor. |
+| `wired` | `public function wired(): void` | Registers `Totoglu\PaymentsStripe` namespace when wired to a `ProcessWire` instance. |
 | `init` | `public function init(): void` | Attaches lazy `Payments::registerDrivers` after-hook. |
 | `gateway` | `public function gateway(): StripeGateway` | Returns the configured `StripeGateway` driver bound to `Payments::http()`. |
 
@@ -51,7 +51,7 @@ public function fromStripeMinorAmount(int $stripeAmount, string $currency): Mone
 | Method | Signature | Notes |
 |---|---|---|
 | `authorize` | `public function authorize(PaymentIntentRequest $request, array $gatewayConfig): TransactionOutcome` | Creates PaymentIntent with manual capture mode. |
-| `purchase` | `public function purchase(PaymentIntentRequest $request, array $gatewayConfig): TransactionOutcome` | Creates/confirms PaymentIntent according to `capture_method` and payment method/return details. |
+| `purchase` | `public function purchase(PaymentIntentRequest $request, array $gatewayConfig): TransactionOutcome` | Creates/confirms PaymentIntent with automatic capture mode (or Hosted Checkout Session / zero-amount SetupIntent). |
 | `capture` | `public function capture(TransactionRecord $authTx, ?Money $amount, array $gatewayConfig): TransactionOutcome` | Captures full or partial authorized PaymentIntent amount. |
 | `refund` | `public function refund(TransactionRecord $paidTx, ?Money $amount, string $reason, array $gatewayConfig): TransactionOutcome` | Issues full or partial refund against settled charge/PaymentIntent. |
 | `void` | `public function void(TransactionRecord $authTx, array $gatewayConfig): TransactionOutcome` | Cancels an uncaptured PaymentIntent authorization. |
